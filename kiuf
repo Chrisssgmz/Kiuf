@@ -1,0 +1,953 @@
+#!/usr/bin/env bash
+# kiuf (Keep It Updated Fedora) - Safe, modular, fault-tolerant updater for Fedora Workstation
+# Supports DNF (DNF4/DNF5), Flatpak, and Snap. Compatible with Bash and Zsh.
+
+set -uo pipefail
+
+readonly VERSION="1.1.0"
+readonly SCRIPT_NAME="kiuf"
+readonly DEFAULT_MAX_LOGS=15
+
+# --- CLI Options ---
+ASSUME_YES=false
+CLEAN=false
+CHECK_ONLY=false
+NO_LOG=false
+SHOW_LAST_LOG=false
+SKIP_MANAGERS=()
+RAW_ARGS=()
+
+# --- Logging Config ---
+LOG_DIR="${KIUF_LOG_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}/kiuf/logs}"
+MAX_LOGS="${KIUF_MAX_LOGS:-${DEFAULT_MAX_LOGS}}"
+LOGGING_ENABLED=false
+LOG_FILE=""
+TMP_LOG_DIR=""
+
+# --- Internal State ---
+START_TIME=0
+START_TIMESTAMP=""
+REBOOT_REQUIRED=false
+SUDO_READY=false
+SUDO_KEEPALIVE_PID=""
+INTERRUPTED=false
+
+declare -A STATUS=(
+    [dnf]="SKIPPED"
+    [flatpak]="SKIPPED"
+    [snap]="SKIPPED"
+)
+declare -A DETAIL=(
+    [dnf]=""
+    [flatpak]=""
+    [snap]=""
+)
+declare -A CHANGE_COUNT=(
+    [dnf]=0
+    [flatpak]=0
+    [snap]=0
+)
+
+# --- ANSI Colors (initialized in setup_colors) ---
+C_RESET=""
+C_BOLD=""
+C_DIM=""
+C_RED=""
+C_GREEN=""
+C_YELLOW=""
+C_BLUE=""
+C_CYAN=""
+
+setup_colors() {
+    if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+        C_RESET=$'\033[0m'
+        C_BOLD=$'\033[1m'
+        C_DIM=$'\033[2m'
+        C_RED=$'\033[31m'
+        C_GREEN=$'\033[32m'
+        C_YELLOW=$'\033[33m'
+        C_BLUE=$'\033[34m'
+        C_CYAN=$'\033[36m'
+    fi
+}
+
+# --- UI Helpers ---
+log_info() {
+    printf '%s[INFO]%s %s\n' "${C_BLUE}${C_BOLD}" "${C_RESET}" "$1"
+}
+
+log_ok() {
+    printf '%s[OK]%s %s\n' "${C_GREEN}${C_BOLD}" "${C_RESET}" "$1"
+}
+
+log_warn() {
+    printf '%s[WARN]%s %s\n' "${C_YELLOW}${C_BOLD}" "${C_RESET}" "$1"
+}
+
+log_err() {
+    printf '%s[ERROR]%s %s\n' "${C_RED}${C_BOLD}" "${C_RESET}" "$1" >&2
+}
+
+print_section() {
+    printf '\n%s==> %s%s\n' "${C_CYAN}${C_BOLD}" "$1" "${C_RESET}"
+}
+
+usage() {
+    cat <<EOF
+${C_BOLD}${SCRIPT_NAME}${C_RESET} v${VERSION} - Keep It Updated Fedora (DNF, Flatpak, Snap)
+
+${C_BOLD}USAGE:${C_RESET}
+    ${SCRIPT_NAME} [OPTIONS]
+
+${C_BOLD}OPTIONS:${C_RESET}
+    -y, --yes               Non-interactive mode (automatic confirmation)
+    -c, --clean             Post-update cleanup (dnf autoremove and flatpak uninstall --unused)
+        --check             Read-only mode: check for pending updates without installing (no log created)
+        --skip <manager>    Skip a specific manager: dnf, flatpak, or snap (repeatable or comma-separated)
+        --no-log            Run normally without creating or saving a log file
+        --last-log          Display the most recent log file and exit
+    -v, --version           Show script version
+    -h, --help              Show this help message and exit
+
+${C_BOLD}ENVIRONMENT VARIABLES:${C_RESET}
+    KIUF_LOG_DIR            Override log directory (default: \${XDG_STATE_HOME:-\$HOME/.local/state}/kiuf/logs)
+    KIUF_MAX_LOGS           Maximum number of log files to keep (default: ${DEFAULT_MAX_LOGS})
+    NO_COLOR                Disable ANSI colors when set to a non-empty value
+
+${C_BOLD}EXAMPLES:${C_RESET}
+    ${SCRIPT_NAME}                        Full interactive update
+    ${SCRIPT_NAME} -y -c                  Automatic update with post-update cleanup
+    ${SCRIPT_NAME} --check                Check available updates without installing
+    ${SCRIPT_NAME} --skip snap            Update only DNF and Flatpak
+    ${SCRIPT_NAME} --no-log -y            Automatic update without writing a log file
+    ${SCRIPT_NAME} --last-log             View the latest update log
+    NO_COLOR=1 ${SCRIPT_NAME} --check     Run without ANSI colors
+EOF
+}
+
+# --- Signal Handling & Cleanup ---
+cleanup() {
+    if [[ -n "${SUDO_KEEPALIVE_PID}" ]] && kill -0 "${SUDO_KEEPALIVE_PID}" 2>/dev/null; then
+        kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true
+        wait "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${TMP_LOG_DIR}" && -d "${TMP_LOG_DIR}" ]]; then
+        rm -rf "${TMP_LOG_DIR}"
+    fi
+}
+
+handle_signal() {
+    local sig="$1"
+    INTERRUPTED=true
+    printf '\n' >&2
+    log_warn "Execution interrupted by signal (${sig}). Exiting cleanly..."
+    cleanup
+    if [[ "${sig}" == "INT" ]]; then
+        exit 130
+    fi
+    exit 143
+}
+
+# --- Utilities ---
+is_skipped() {
+    local target="$1"
+    local item
+    for item in "${SKIP_MANAGERS[@]}"; do
+        if [[ "${item}" == "${target}" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+add_skip_managers() {
+    local raw="$1"
+    local item
+    local -a items=()
+    IFS=',' read -r -a items <<< "${raw}"
+    for item in "${items[@]}"; do
+        case "${item}" in
+            dnf|flatpak|snap)
+                SKIP_MANAGERS+=("${item}")
+                ;;
+            *)
+                log_err "Invalid manager for --skip: '${item}'. Valid values: dnf, flatpak, snap."
+                exit 2
+                ;;
+        esac
+    done
+}
+
+format_duration() {
+    local total_seconds="$1"
+    local minutes=$((total_seconds / 60))
+    local seconds=$((total_seconds % 60))
+    if ((minutes > 0)); then
+        printf '%dm %ds' "${minutes}" "${seconds}"
+    else
+        printf '%ds' "${seconds}"
+    fi
+}
+
+snap_has_packages() {
+    local output
+    output=$(snap list 2>/dev/null) || return 1
+    # snap list prints a header line when packages exist; verify at least 2 non-empty lines
+    local lines
+    lines=$(printf '%s\n' "${output}" | awk 'NF {count++} END {print count+0}')
+    ((lines > 1))
+}
+
+snap_service_active() {
+    command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet snapd 2>/dev/null
+}
+
+# --- Logging & Rotation ---
+init_logging() {
+    if [[ "${NO_LOG}" == true || "${CHECK_ONLY}" == true ]]; then
+        LOGGING_ENABLED=false
+        return 0
+    fi
+
+    if [[ ! "${MAX_LOGS}" =~ ^[1-9][0-9]*$ ]]; then
+        log_warn "Invalid KIUF_MAX_LOGS value ('${MAX_LOGS}'). Falling back to ${DEFAULT_MAX_LOGS}."
+        MAX_LOGS="${DEFAULT_MAX_LOGS}"
+    fi
+
+    if ! mkdir -p "${LOG_DIR}" 2>/dev/null; then
+        log_warn "Could not create log directory '${LOG_DIR}'. Continuing without logging."
+        LOGGING_ENABLED=false
+        return 0
+    fi
+
+    TMP_LOG_DIR=$(mktemp -d 2>/dev/null || true)
+    if [[ -z "${TMP_LOG_DIR}" || ! -d "${TMP_LOG_DIR}" ]]; then
+        log_warn "Could not create temporary directory for logs. Continuing without logging."
+        LOGGING_ENABLED=false
+        return 0
+    fi
+
+    local file_stamp
+    file_stamp=$(date +%Y-%m-%d_%H-%M-%S)
+    LOG_FILE="${LOG_DIR}/${SCRIPT_NAME}_${file_stamp}.log"
+    LOGGING_ENABLED=true
+    return 0
+}
+
+sanitize_log_output() {
+    # 1. Resolve carriage returns (keep only the final segment after the last \r)
+    # 2. Strip ANSI CSI, OSC, and simple escape sequences
+    # 3. Trim trailing whitespace, collapse duplicate blank lines, drop progress-bar noise
+    local cr=$'\r'
+    local esc=$'\033'
+    local bel=$'\a'
+
+    LC_ALL=C sed -E \
+        -e "s/.*${cr}//" \
+        -e "s/${esc}\\[[0-9;?]*[ -\\/]*[@-~]//g" \
+        -e "s/${esc}\\][^${bel}${esc}]*(${bel}|${esc}\\\\)//g" \
+        -e "s/${esc}[()#][0-9A-Za-z]//g" \
+        -e "s/${esc}//g" \
+        -e 's/[[:space:]]+$//' |
+    awk '
+        /^[[:space:]]*$/ {
+            if (!blank) { print ""; blank = 1 }
+            next
+        }
+        /^[[:space:]]*[0-9]+%[[:space:]]*\[[=#>. -]+\]/ { next }
+        /^[[:space:]]*\[[=#>. -]+\][[:space:]]*[0-9]+%/ { next }
+        /^[[:space:]]*[|\\\/-][[:space:]]*$/ { next }
+        { blank = 0; print }
+    '
+}
+
+run_logged_cmd() {
+    local mgr="$1"
+    shift
+
+    if [[ "${LOGGING_ENABLED}" == true && -n "${TMP_LOG_DIR}" ]]; then
+        local mgr_tmp="${TMP_LOG_DIR}/${mgr}.raw"
+        "$@" 2>&1 | tee -a "${mgr_tmp}"
+        return "${PIPESTATUS[0]}"
+    else
+        "$@"
+        return $?
+    fi
+}
+
+count_manager_changes() {
+    local mgr="$1"
+    local clean_file="$2"
+
+    if [[ ! -s "${clean_file}" ]]; then
+        printf '0\n'
+        return 0
+    fi
+
+    local count=0
+    case "${mgr}" in
+        dnf)
+            # Match DNF5/DNF4 transaction actions (Upgrading/Installing/Removing/Reinstalling/Downgrading/Erasing)
+            count=$(awk '
+                /^[[:space:]]*\[[0-9]+\/[0-9]+\][[:space:]]+(Upgrading|Installing|Removing|Reinstalling|Downgrading|Erasing)[[:space:]]+/ { c++; next }
+                /^[[:space:]]+(Upgrading|Installing|Removing|Reinstalling|Downgrading|Erasing)[[:space:]]+:[[:space:]]+/ { c++; next }
+                END { print c + 0 }
+            ' "${clean_file}")
+            ;;
+        flatpak)
+            # Match numbered Flatpak transaction entries (e.g., " 1.  org.mozilla.firefox ...")
+            count=$(awk '
+                /^[[:space:]]*[0-9]+\.[[:space:]]+[A-Za-z0-9._-]+/ { c++ }
+                END { print c + 0 }
+            ' "${clean_file}")
+            ;;
+        snap)
+            # Match lines reporting refreshed snaps (e.g., "firefox 130.0 from Mozilla refreshed")
+            count=$(awk '
+                /refreshed[[:space:]]*$/ { c++ }
+                END { print c + 0 }
+            ' "${clean_file}")
+            ;;
+        *)
+            count=0
+            ;;
+    esac
+
+    printf '%s\n' "${count}"
+}
+
+write_log_file() {
+    local exit_code="$1"
+    local duration="$2"
+
+    if [[ "${LOGGING_ENABLED}" == false || -z "${LOG_FILE}" ]]; then
+        return 0
+    fi
+
+    local host kernel flags_str mgr raw_file clean_file
+    host=$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'unknown')
+    kernel=$(uname -r 2>/dev/null || printf 'unknown')
+    if ((${#RAW_ARGS[@]} > 0)); then
+        flags_str="${RAW_ARGS[*]}"
+    else
+        flags_str="(none)"
+    fi
+
+    # Pre-process per-manager raw outputs into sanitized files and compute change counts
+    for mgr in dnf flatpak snap; do
+        raw_file="${TMP_LOG_DIR}/${mgr}.raw"
+        clean_file="${TMP_LOG_DIR}/${mgr}.clean"
+        if [[ -f "${raw_file}" ]]; then
+            sanitize_log_output < "${raw_file}" > "${clean_file}"
+            CHANGE_COUNT[${mgr}]=$(count_manager_changes "${mgr}" "${clean_file}")
+        else
+            : > "${clean_file}"
+            CHANGE_COUNT[${mgr}]=0
+        fi
+    done
+
+    {
+        printf '============================================================\n'
+        printf '  %s v%s - Update Log\n' "${SCRIPT_NAME}" "${VERSION}"
+        printf '============================================================\n'
+        printf 'Date/Time : %s\n' "${START_TIMESTAMP}"
+        printf 'Hostname  : %s\n' "${host}"
+        printf 'Kernel    : %s\n' "${kernel}"
+        printf 'Flags     : %s\n' "${flags_str}"
+        printf '\n'
+
+        printf '=== QUICK SUMMARY ===\n'
+        printf '  %-10s %-10s %-10s %s\n' "MANAGER" "STATUS" "CHANGES" "DETAIL"
+        printf '  %-10s %-10s %-10s %s\n' "----------" "----------" "----------" "------------------------------"
+        for mgr in dnf flatpak snap; do
+            local changes_display="-"
+            if [[ "${STATUS[${mgr}]}" == "OK" ]]; then
+                changes_display="${CHANGE_COUNT[${mgr}]}"
+            fi
+            printf '  %-10s %-10s %-10s %s\n' "${mgr}" "${STATUS[${mgr}]}" "${changes_display}" "${DETAIL[${mgr}]}"
+        done
+        printf '\n'
+
+        local upper_mgr
+        for mgr in dnf flatpak snap; do
+            upper_mgr="${mgr^^}"
+            clean_file="${TMP_LOG_DIR}/${mgr}.clean"
+            printf '=== %s ===\n' "${upper_mgr}"
+            printf 'Status  : %s (%s)\n' "${STATUS[${mgr}]}" "${DETAIL[${mgr}]}"
+            if [[ "${STATUS[${mgr}]}" == "OK" ]]; then
+                printf 'Changes : %s\n' "${CHANGE_COUNT[${mgr}]}"
+            fi
+            if [[ -s "${clean_file}" ]]; then
+                printf '\n'
+                cat "${clean_file}"
+                printf '\n'
+            else
+                printf '(no command output recorded)\n'
+            fi
+            printf '\n'
+        done
+
+        printf '============================================================\n'
+        printf 'Total duration  : %s\n' "${duration}"
+        if [[ "${REBOOT_REQUIRED}" == true ]]; then
+            printf 'Reboot required : yes\n'
+        else
+            printf 'Reboot required : no\n'
+        fi
+        printf 'Final exit code : %s\n' "${exit_code}"
+        printf '============================================================\n'
+    } > "${LOG_FILE}"
+}
+
+rotate_logs() {
+    if [[ "${LOGGING_ENABLED}" == false || ! -d "${LOG_DIR}" ]]; then
+        return 0
+    fi
+
+    local -a log_files=()
+    local f
+    while IFS= read -r f; do
+        [[ -n "${f}" ]] && log_files+=("${f}")
+    done < <(find "${LOG_DIR}" -maxdepth 1 -type f -name "${SCRIPT_NAME}_*.log" -printf '%f\n' 2>/dev/null | sort -r)
+
+    local total="${#log_files[@]}"
+    if ((total <= MAX_LOGS)); then
+        return 0
+    fi
+
+    local idx
+    for ((idx = MAX_LOGS; idx < total; idx++)); do
+        rm -f "${LOG_DIR}/${log_files[${idx}]}"
+    done
+}
+
+show_last_log() {
+    if [[ ! -d "${LOG_DIR}" ]]; then
+        log_warn "No logs found (directory does not exist: ${LOG_DIR})."
+        return 1
+    fi
+
+    local latest
+    latest=$(find "${LOG_DIR}" -maxdepth 1 -type f -name "${SCRIPT_NAME}_*.log" -printf '%f\n' 2>/dev/null | sort -r | head -n 1)
+
+    if [[ -z "${latest}" ]]; then
+        log_warn "No log files found in ${LOG_DIR}."
+        return 1
+    fi
+
+    local latest_path="${LOG_DIR}/${latest}"
+    if [[ -t 1 && -n "${PAGER:-}" ]]; then
+        local pager_bin="${PAGER%% *}"
+        if command -v "${pager_bin}" >/dev/null 2>&1; then
+            # shellcheck disable=SC2086
+            ${PAGER} "${latest_path}"
+            return $?
+        fi
+    fi
+
+    cat "${latest_path}"
+    return $?
+}
+
+# --- Argument Parsing ---
+parse_args() {
+    RAW_ARGS=("$@")
+    while (($# > 0)); do
+        case "$1" in
+            -y|--yes)
+                ASSUME_YES=true
+                shift
+                ;;
+            -c|--clean)
+                CLEAN=true
+                shift
+                ;;
+            --check)
+                CHECK_ONLY=true
+                shift
+                ;;
+            --no-log)
+                NO_LOG=true
+                shift
+                ;;
+            --last-log)
+                SHOW_LAST_LOG=true
+                shift
+                ;;
+            --skip)
+                if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+                    log_err "Option --skip requires an argument (dnf, flatpak, or snap)."
+                    exit 2
+                fi
+                add_skip_managers "$2"
+                shift 2
+                ;;
+            --skip=*)
+                local val="${1#*=}"
+                if [[ -z "${val}" ]]; then
+                    log_err "Option --skip requires an argument (dnf, flatpak, or snap)."
+                    exit 2
+                fi
+                add_skip_managers "${val}"
+                shift
+                ;;
+            -v|--version)
+                printf '%s %s\n' "${SCRIPT_NAME}" "${VERSION}"
+                exit 0
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                log_err "Unknown option: '$1'. Use --help to see available options."
+                exit 2
+                ;;
+        esac
+    done
+}
+
+# --- Sudo Verification ---
+check_sudo() {
+    # Read-only mode (--check) does not require root privileges
+    if [[ "${CHECK_ONLY}" == true ]]; then
+        return 0
+    fi
+
+    local needs_root=false
+
+    if ! is_skipped "dnf" && command -v dnf >/dev/null 2>&1; then
+        needs_root=true
+    fi
+
+    if ! is_skipped "snap" && command -v snap >/dev/null 2>&1 && snap_service_active && snap_has_packages; then
+        needs_root=true
+    fi
+
+    if [[ "${needs_root}" == false ]]; then
+        return 0
+    fi
+
+    if [[ "${EUID}" -eq 0 ]]; then
+        SUDO_READY=true
+        return 0
+    fi
+
+    if ! command -v sudo >/dev/null 2>&1; then
+        log_err "Command 'sudo' not found; cannot run package managers that require root privileges."
+        SUDO_READY=false
+        return 1
+    fi
+
+    log_info "Administrator privileges are required to update system packages."
+    if sudo -v; then
+        SUDO_READY=true
+        # Keep the sudo timestamp alive while this script is running
+        (
+            while true; do
+                sleep 50
+                sudo -n true 2>/dev/null || exit 0
+                kill -0 "$$" 2>/dev/null || exit 0
+            done
+        ) &
+        SUDO_KEEPALIVE_PID=$!
+        return 0
+    else
+        log_err "Failed to obtain sudo privileges. Managers requiring root will fail."
+        SUDO_READY=false
+        return 1
+    fi
+}
+
+# --- Manager: DNF ---
+check_dnf_reboot() {
+    local rc=0
+    if dnf needs-restarting --help >/dev/null 2>&1; then
+        dnf needs-restarting -r >/dev/null 2>&1
+        rc=$?
+        if [[ "${rc}" -eq 1 ]]; then
+            REBOOT_REQUIRED=true
+        fi
+    elif command -v needs-restarting >/dev/null 2>&1; then
+        needs-restarting -r >/dev/null 2>&1
+        rc=$?
+        if [[ "${rc}" -eq 1 ]]; then
+            REBOOT_REQUIRED=true
+        fi
+    fi
+}
+
+update_dnf() {
+    print_section "DNF (System Packages)"
+
+    if is_skipped "dnf"; then
+        STATUS[dnf]="SKIPPED"
+        DETAIL[dnf]="skipped via --skip"
+        log_warn "DNF skipped by user."
+        return 0
+    fi
+
+    if ! command -v dnf >/dev/null 2>&1; then
+        STATUS[dnf]="SKIPPED"
+        DETAIL[dnf]="not installed"
+        log_warn "DNF is not installed on this system."
+        return 0
+    fi
+
+    local rc=0
+
+    if [[ "${CHECK_ONLY}" == true ]]; then
+        log_info "Checking for pending DNF updates..."
+        dnf check-upgrade --refresh
+        rc=$?
+        if [[ "${rc}" -eq 0 ]]; then
+            STATUS[dnf]="OK"
+            DETAIL[dnf]="up to date"
+            log_ok "DNF is up to date."
+        elif [[ "${rc}" -eq 100 ]]; then
+            STATUS[dnf]="OK"
+            DETAIL[dnf]="updates available"
+            log_ok "Pending updates available in DNF."
+        else
+            STATUS[dnf]="ERROR"
+            DETAIL[dnf]="exit code ${rc}"
+            log_err "Failed to check DNF updates (exit code ${rc})."
+        fi
+        return 0
+    fi
+
+    if [[ "${SUDO_READY}" == false ]]; then
+        STATUS[dnf]="ERROR"
+        DETAIL[dnf]="missing sudo privileges"
+        log_err "Cannot run DNF without administrator privileges."
+        return 0
+    fi
+
+    local dnf_cmd=()
+    if [[ "${EUID}" -ne 0 ]]; then
+        dnf_cmd+=(sudo)
+    fi
+    dnf_cmd+=(dnf upgrade --refresh)
+    if [[ "${ASSUME_YES}" == true ]]; then
+        dnf_cmd+=(-y)
+    fi
+
+    log_info "Running: ${dnf_cmd[*]}"
+    run_logged_cmd "dnf" "${dnf_cmd[@]}"
+    rc=$?
+
+    if [[ "${rc}" -ne 0 ]]; then
+        STATUS[dnf]="ERROR"
+        DETAIL[dnf]="exit code ${rc}"
+        log_err "DNF exited with error (exit code ${rc})."
+        return 0
+    fi
+
+    if [[ "${CLEAN}" == true ]]; then
+        local clean_cmd=()
+        if [[ "${EUID}" -ne 0 ]]; then
+            clean_cmd+=(sudo)
+        fi
+        clean_cmd+=(dnf autoremove)
+        if [[ "${ASSUME_YES}" == true ]]; then
+            clean_cmd+=(-y)
+        fi
+
+        log_info "Removing unused packages with: ${clean_cmd[*]}"
+        run_logged_cmd "dnf" "${clean_cmd[@]}"
+        local clean_rc=$?
+        if [[ "${clean_rc}" -ne 0 ]]; then
+            STATUS[dnf]="ERROR"
+            DETAIL[dnf]="cleanup failed (exit code ${clean_rc})"
+            log_err "DNF cleanup failed (exit code ${clean_rc})."
+            return 0
+        fi
+    fi
+
+    check_dnf_reboot
+
+    STATUS[dnf]="OK"
+    if [[ "${REBOOT_REQUIRED}" == true ]]; then
+        DETAIL[dnf]="updated (reboot required)"
+    else
+        DETAIL[dnf]="updated"
+    fi
+    log_ok "DNF updated successfully."
+    return 0
+}
+
+# --- Manager: Flatpak ---
+update_flatpak() {
+    print_section "Flatpak (Applications)"
+
+    if is_skipped "flatpak"; then
+        STATUS[flatpak]="SKIPPED"
+        DETAIL[flatpak]="skipped via --skip"
+        log_warn "Flatpak skipped by user."
+        return 0
+    fi
+
+    if ! command -v flatpak >/dev/null 2>&1; then
+        STATUS[flatpak]="SKIPPED"
+        DETAIL[flatpak]="not installed"
+        log_warn "Flatpak is not installed on this system."
+        return 0
+    fi
+
+    local remotes
+    remotes=$(flatpak remotes 2>/dev/null || true)
+    if [[ -z "${remotes}" ]]; then
+        STATUS[flatpak]="SKIPPED"
+        DETAIL[flatpak]="no remotes configured"
+        log_warn "Flatpak has no configured remotes."
+        return 0
+    fi
+
+    local installed
+    installed=$(flatpak list 2>/dev/null || true)
+    if [[ -z "${installed}" ]]; then
+        STATUS[flatpak]="SKIPPED"
+        DETAIL[flatpak]="no applications installed"
+        log_warn "No Flatpak applications installed."
+        return 0
+    fi
+
+    local rc=0
+
+    if [[ "${CHECK_ONLY}" == true ]]; then
+        log_info "Checking for pending Flatpak updates..."
+        local pending
+        pending=$(flatpak remote-ls --updates 2>&1)
+        rc=$?
+        if [[ "${rc}" -ne 0 ]]; then
+            printf '%s\n' "${pending}" >&2
+            STATUS[flatpak]="ERROR"
+            DETAIL[flatpak]="exit code ${rc}"
+            log_err "Failed to check Flatpak updates (exit code ${rc})."
+        elif [[ -z "${pending}" ]]; then
+            STATUS[flatpak]="OK"
+            DETAIL[flatpak]="up to date"
+            log_ok "Flatpak is up to date."
+        else
+            printf '%s\n' "${pending}"
+            STATUS[flatpak]="OK"
+            DETAIL[flatpak]="updates available"
+            log_ok "Pending updates available in Flatpak."
+        fi
+        return 0
+    fi
+
+    local fp_cmd=(flatpak update)
+    if [[ "${ASSUME_YES}" == true ]]; then
+        fp_cmd+=(-y)
+    fi
+
+    log_info "Running: ${fp_cmd[*]}"
+    run_logged_cmd "flatpak" "${fp_cmd[@]}"
+    rc=$?
+
+    if [[ "${rc}" -ne 0 ]]; then
+        STATUS[flatpak]="ERROR"
+        DETAIL[flatpak]="exit code ${rc}"
+        log_err "Flatpak exited with error (exit code ${rc})."
+        return 0
+    fi
+
+    if [[ "${CLEAN}" == true ]]; then
+        local fp_clean=(flatpak uninstall --unused)
+        if [[ "${ASSUME_YES}" == true ]]; then
+            fp_clean+=(-y)
+        fi
+        log_info "Removing unused runtimes with: ${fp_clean[*]}"
+        run_logged_cmd "flatpak" "${fp_clean[@]}"
+        local clean_rc=$?
+        if [[ "${clean_rc}" -ne 0 ]]; then
+            STATUS[flatpak]="ERROR"
+            DETAIL[flatpak]="cleanup failed (exit code ${clean_rc})"
+            log_err "Flatpak cleanup failed (exit code ${clean_rc})."
+            return 0
+        fi
+    fi
+
+    STATUS[flatpak]="OK"
+    DETAIL[flatpak]="updated"
+    log_ok "Flatpak updated successfully."
+    return 0
+}
+
+# --- Manager: Snap ---
+update_snap() {
+    print_section "Snap (Snap Packages)"
+
+    if is_skipped "snap"; then
+        STATUS[snap]="SKIPPED"
+        DETAIL[snap]="skipped via --skip"
+        log_warn "Snap skipped by user."
+        return 0
+    fi
+
+    if ! command -v snap >/dev/null 2>&1; then
+        STATUS[snap]="SKIPPED"
+        DETAIL[snap]="not installed"
+        log_warn "Snap is not installed on this system."
+        return 0
+    fi
+
+    if ! snap_service_active; then
+        STATUS[snap]="SKIPPED"
+        DETAIL[snap]="snapd service inactive"
+        log_warn "The snapd service is not active."
+        return 0
+    fi
+
+    if ! snap_has_packages; then
+        STATUS[snap]="SKIPPED"
+        DETAIL[snap]="no packages installed"
+        log_warn "No Snap packages installed."
+        return 0
+    fi
+
+    local rc=0
+
+    if [[ "${CHECK_ONLY}" == true ]]; then
+        log_info "Checking for pending Snap updates..."
+        snap refresh --list
+        rc=$?
+        if [[ "${rc}" -eq 0 ]]; then
+            STATUS[snap]="OK"
+            DETAIL[snap]="check completed"
+            log_ok "Snap check completed."
+        else
+            STATUS[snap]="ERROR"
+            DETAIL[snap]="exit code ${rc}"
+            log_err "Failed to check Snap updates (exit code ${rc})."
+        fi
+        return 0
+    fi
+
+    if [[ "${SUDO_READY}" == false ]]; then
+        STATUS[snap]="ERROR"
+        DETAIL[snap]="missing sudo privileges"
+        log_err "Cannot run Snap without administrator privileges."
+        return 0
+    fi
+
+    local snap_cmd=()
+    if [[ "${EUID}" -ne 0 ]]; then
+        snap_cmd+=(sudo)
+    fi
+    snap_cmd+=(snap refresh)
+
+    log_info "Running: ${snap_cmd[*]}"
+    run_logged_cmd "snap" "${snap_cmd[@]}"
+    rc=$?
+
+    if [[ "${rc}" -ne 0 ]]; then
+        STATUS[snap]="ERROR"
+        DETAIL[snap]="exit code ${rc}"
+        log_err "Snap exited with error (exit code ${rc})."
+        return 0
+    fi
+
+    STATUS[snap]="OK"
+    DETAIL[snap]="updated"
+    log_ok "Snap updated successfully."
+    return 0
+}
+
+# --- Final Summary ---
+print_summary() {
+    local duration="$1"
+
+    printf '\n%s============================================================%s\n' "${C_BOLD}" "${C_RESET}"
+    if [[ "${CHECK_ONLY}" == true ]]; then
+        printf '%s  UPDATE CHECK SUMMARY (%s)%s\n' "${C_BOLD}" "${SCRIPT_NAME}" "${C_RESET}"
+    else
+        printf '%s  UPDATE SUMMARY (%s)%s\n' "${C_BOLD}" "${SCRIPT_NAME}" "${C_RESET}"
+    fi
+    printf '%s============================================================%s\n' "${C_BOLD}" "${C_RESET}"
+    printf '  %-12s %-12s %s\n' "MANAGER" "STATUS" "DETAIL"
+    printf '  %-12s %-12s %s\n' "------------" "------------" "------------------------------"
+
+    local mgr state detail color
+    for mgr in dnf flatpak snap; do
+        state="${STATUS[${mgr}]}"
+        detail="${DETAIL[${mgr}]}"
+        case "${state}" in
+            OK)      color="${C_GREEN}${C_BOLD}" ;;
+            SKIPPED) color="${C_YELLOW}${C_BOLD}" ;;
+            ERROR)   color="${C_RED}${C_BOLD}" ;;
+            *)       color="" ;;
+        esac
+        printf '  %-12s %s%-12s%s %s\n' "${mgr}" "${color}" "${state}" "${C_RESET}" "${detail}"
+    done
+
+    printf '%s------------------------------------------------------------%s\n' "${C_DIM}" "${C_RESET}"
+    printf '  Total time: %s%s%s\n' "${C_BOLD}" "${duration}" "${C_RESET}"
+
+    if [[ "${LOGGING_ENABLED}" == true && -n "${LOG_FILE}" ]]; then
+        printf '  Log saved : %s%s%s\n' "${C_DIM}" "${LOG_FILE}" "${C_RESET}"
+    fi
+
+    if [[ "${REBOOT_REQUIRED}" == true ]]; then
+        printf '\n  %s[!] A system reboot is recommended to apply kernel or core service updates.%s\n' "${C_YELLOW}${C_BOLD}" "${C_RESET}"
+    fi
+
+    printf '%s============================================================%s\n' "${C_BOLD}" "${C_RESET}"
+}
+
+# --- Entry Point ---
+main() {
+    setup_colors
+    parse_args "$@"
+
+    if [[ "${SHOW_LAST_LOG}" == true ]]; then
+        show_last_log
+        return $?
+    fi
+
+    trap 'handle_signal INT' INT
+    trap 'handle_signal TERM' TERM
+    trap cleanup EXIT
+
+    START_TIME=$(date +%s)
+    START_TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S %Z')
+
+    init_logging
+
+    if [[ "${CHECK_ONLY}" == true ]]; then
+        log_info "Starting ${SCRIPT_NAME} v${VERSION} in read-only mode (--check)..."
+    else
+        log_info "Starting ${SCRIPT_NAME} v${VERSION}..."
+    fi
+
+    check_sudo || true
+
+    update_dnf
+    update_flatpak
+    update_snap
+
+    local final_rc=0
+    local mgr
+    for mgr in dnf flatpak snap; do
+        if [[ "${STATUS[${mgr}]}" == "ERROR" ]]; then
+            final_rc=1
+            break
+        fi
+    done
+
+    local end_time elapsed duration
+    end_time=$(date +%s)
+    elapsed=$((end_time - START_TIME))
+    duration=$(format_duration "${elapsed}")
+
+    if [[ "${INTERRUPTED}" == false ]]; then
+        write_log_file "${final_rc}" "${duration}"
+        rotate_logs
+        print_summary "${duration}"
+    fi
+
+    return "${final_rc}"
+}
+
+main "$@"
