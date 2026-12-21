@@ -4,7 +4,7 @@
 
 set -uo pipefail
 
-readonly VERSION="1.2.0"
+readonly VERSION="1.2.5"
 readonly SCRIPT_NAME="kiuf"
 readonly DEFAULT_MAX_LOGS=15
 readonly DEFAULT_MIN_DISK_MB=2048
