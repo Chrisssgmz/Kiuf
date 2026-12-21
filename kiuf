@@ -235,22 +235,12 @@ normalize_manager_name() {
     esac
 }
 
-is_valid_manager() {
+array_contains() {
     local target="$1"
-    local m
-    for m in "${ALL_MANAGERS[@]}"; do
-        if [[ "${m}" == "${target}" ]]; then
-            return 0
-        fi
-    done
-    return 1
-}
-
-is_optional_manager() {
-    local target="$1"
-    local m
-    for m in "${OPTIONAL_MANAGERS[@]}"; do
-        if [[ "${m}" == "${target}" ]]; then
+    shift
+    local item
+    for item in "$@"; do
+        if [[ "${item}" == "${target}" ]]; then
             return 0
         fi
     done
@@ -258,113 +248,65 @@ is_optional_manager() {
 }
 
 is_skipped() {
-    local target="$1"
-    local item
-    for item in "${SKIP_MANAGERS[@]}"; do
-        if [[ "${item}" == "${target}" ]]; then
-            return 0
-        fi
-    done
-    return 1
+    array_contains "$1" "${SKIP_MANAGERS[@]}"
 }
 
-is_only_manager() {
-    local target="$1"
-    local item
-    for item in "${ONLY_MANAGERS[@]}"; do
-        if [[ "${item}" == "${target}" ]]; then
-            return 0
-        fi
-    done
-    return 1
+skip_manager() {
+    local mgr="$1"
+    local detail="$2"
+    local message="$3"
+    STATUS["${mgr}"]="SKIPPED"
+    DETAIL["${mgr}"]="${detail}"
+    log_warn "${message}"
+    return 0
 }
 
-is_optional_manager_enabled() {
-    local target="$1"
-    local item
-    for item in "${ENABLED_OPTIONAL_MANAGERS[@]}"; do
-        if [[ "${item}" == "${target}" ]]; then
-            return 0
-        fi
-    done
-    return 1
-}
+add_managers() {
+    local flag="$1"
+    local raw="$2"
+    local allow_all=false
+    local -n _target_arr="$3"
+    local -n _allowed_arr="$4"
+    local hint="$5"
 
-is_active_manager() {
-    local target="$1"
-    local item
-    for item in "${ACTIVE_MANAGERS[@]}"; do
-        if [[ "${item}" == "${target}" ]]; then
-            return 0
+    if [[ "${flag}" == "--with" ]]; then
+        allow_all=true
+    fi
+
+    local item norm m
+    local -a items=()
+    IFS=',' read -r -a items <<< "${raw}"
+    for item in "${items[@]}"; do
+        item="${item//[[:space:]]/}"
+        [[ -z "${item}" ]] && continue
+        norm=$(normalize_manager_name "${item}")
+        if [[ "${allow_all}" == true && "${norm}" == "all" ]]; then
+            for m in "${_allowed_arr[@]}"; do
+                if ! array_contains "${m}" "${_target_arr[@]}"; then
+                    _target_arr+=("${m}")
+                fi
+            done
+        elif array_contains "${norm}" "${_allowed_arr[@]}"; then
+            if ! array_contains "${norm}" "${_target_arr[@]}"; then
+                _target_arr+=("${norm}")
+            fi
+        else
+            log_err "Invalid manager for ${flag}: '${item}'. Valid values: ${hint}."
+            exit 2
         fi
     done
-    return 1
 }
 
 add_skip_managers() {
-    local raw="$1"
-    local item norm
-    local -a items=()
-    IFS=',' read -r -a items <<< "${raw}"
-    for item in "${items[@]}"; do
-        item="${item//[[:space:]]/}"
-        [[ -z "${item}" ]] && continue
-        norm=$(normalize_manager_name "${item}")
-        if is_valid_manager "${norm}"; then
-            if ! is_skipped "${norm}"; then
-                SKIP_MANAGERS+=("${norm}")
-            fi
-        else
-            log_err "Invalid manager for --skip: '${item}'. Valid values: ${ALL_MANAGERS[*]} (or firmware)."
-            exit 2
-        fi
-    done
+    add_managers "--skip" "$1" SKIP_MANAGERS ALL_MANAGERS "${ALL_MANAGERS[*]} (or firmware)"
 }
 
 add_only_managers() {
-    local raw="$1"
-    local item norm
-    local -a items=()
-    IFS=',' read -r -a items <<< "${raw}"
-    for item in "${items[@]}"; do
-        item="${item//[[:space:]]/}"
-        [[ -z "${item}" ]] && continue
-        norm=$(normalize_manager_name "${item}")
-        if is_valid_manager "${norm}"; then
-            if ! is_only_manager "${norm}"; then
-                ONLY_MANAGERS+=("${norm}")
-            fi
-        else
-            log_err "Invalid manager for --only: '${item}'. Valid values: ${ALL_MANAGERS[*]} (or firmware)."
-            exit 2
-        fi
-    done
+    add_managers "--only" "$1" ONLY_MANAGERS ALL_MANAGERS "${ALL_MANAGERS[*]} (or firmware)"
 }
 
 add_optional_managers() {
-    local raw="$1"
-    local item norm om
-    local -a items=()
-    IFS=',' read -r -a items <<< "${raw}"
-    for item in "${items[@]}"; do
-        item="${item//[[:space:]]/}"
-        [[ -z "${item}" ]] && continue
-        norm=$(normalize_manager_name "${item}")
-        if [[ "${norm}" == "all" ]]; then
-            for om in "${OPTIONAL_MANAGERS[@]}"; do
-                if ! is_optional_manager_enabled "${om}"; then
-                    ENABLED_OPTIONAL_MANAGERS+=("${om}")
-                fi
-            done
-        elif is_optional_manager "${norm}"; then
-            if ! is_optional_manager_enabled "${norm}"; then
-                ENABLED_OPTIONAL_MANAGERS+=("${norm}")
-            fi
-        else
-            log_err "Invalid manager for --with: '${item}'. Valid values: ${OPTIONAL_MANAGERS[*]} (or firmware), all."
-            exit 2
-        fi
-    done
+    add_managers "--with" "$1" ENABLED_OPTIONAL_MANAGERS OPTIONAL_MANAGERS "${OPTIONAL_MANAGERS[*]} (or firmware), all"
 }
 
 build_active_managers() {
@@ -372,14 +314,14 @@ build_active_managers() {
     local m
     if ((${#ONLY_MANAGERS[@]} > 0)); then
         for m in "${ALL_MANAGERS[@]}"; do
-            if is_only_manager "${m}"; then
+            if array_contains "${m}" "${ONLY_MANAGERS[@]}"; then
                 ACTIVE_MANAGERS+=("${m}")
             fi
         done
     else
         ACTIVE_MANAGERS=("${CORE_MANAGERS[@]}")
         for m in "${OPTIONAL_MANAGERS[@]}"; do
-            if is_optional_manager_enabled "${m}"; then
+            if array_contains "${m}" "${ENABLED_OPTIONAL_MANAGERS[@]}"; then
                 ACTIVE_MANAGERS+=("${m}")
             fi
         done
@@ -393,6 +335,26 @@ parse_bool() {
         false|0|no|off)  printf 'false\n'; return 0 ;;
         *)               return 1 ;;
     esac
+}
+
+trim_ws() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s\n' "${s}"
+}
+
+set_config_bool() {
+    local -n _bool_var="$1"
+    local key="$2"
+    local val="$3"
+    local line_num="$4"
+    local parsed
+    if parsed=$(parse_bool "${val}"); then
+        _bool_var="${parsed}"
+    else
+        log_warn "Invalid boolean for ${key} in ${CONFIG_FILE}:${line_num} ('${val}')."
+    fi
 }
 
 expand_tilde() {
@@ -426,13 +388,31 @@ load_config() {
         return 0
     fi
 
-    local line key val parsed line_num=0
+    local line key val line_num=0
     while IFS= read -r line || [[ -n "${line}" ]]; do
         line_num=$((line_num + 1))
-        # Strip inline comments outside quotes and trim whitespace
-        line="${line%%#*}"
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
+        # Strip inline comments only outside single or double quotes
+        local stripped="" in_single=false in_double=false ch="" idx=0 line_len=${#line}
+        for ((idx = 0; idx < line_len; idx++)); do
+            ch="${line:idx:1}"
+            if [[ "${ch}" == "'" && "${in_double}" == false ]]; then
+                if [[ "${in_single}" == true ]]; then
+                    in_single=false
+                else
+                    in_single=true
+                fi
+            elif [[ "${ch}" == '"' && "${in_single}" == false ]]; then
+                if [[ "${in_double}" == true ]]; then
+                    in_double=false
+                else
+                    in_double=true
+                fi
+            elif [[ "${ch}" == '#' && "${in_single}" == false && "${in_double}" == false ]]; then
+                break
+            fi
+            stripped+="${ch}"
+        done
+        line=$(trim_ws "${stripped}")
         [[ -z "${line}" ]] && continue
 
         if [[ "${line}" != *=* ]]; then
@@ -440,12 +420,8 @@ load_config() {
             continue
         fi
 
-        key="${line%%=*}"
-        val="${line#*=}"
-        key="${key#"${key%%[![:space:]]*}"}"
-        key="${key%"${key##*[![:space:]]}"}"
-        val="${val#"${val%%[![:space:]]*}"}"
-        val="${val%"${val##*[![:space:]]}"}"
+        key=$(trim_ws "${line%%=*}")
+        val=$(trim_ws "${line#*=}")
 
         # Strip matching surrounding single or double quotes
         if [[ "${val}" =~ ^\"(.*)\"$ ]]; then
@@ -456,48 +432,24 @@ load_config() {
 
         case "${key}" in
             ASSUME_YES|YES)
-                if parsed=$(parse_bool "${val}"); then
-                    ASSUME_YES="${parsed}"
-                else
-                    log_warn "Invalid boolean for ${key} in ${CONFIG_FILE}:${line_num} ('${val}')."
-                fi
+                set_config_bool ASSUME_YES "${key}" "${val}" "${line_num}"
                 ;;
             CLEAN)
-                if parsed=$(parse_bool "${val}"); then
-                    CLEAN="${parsed}"
-                else
-                    log_warn "Invalid boolean for ${key} in ${CONFIG_FILE}:${line_num} ('${val}')."
-                fi
+                set_config_bool CLEAN "${key}" "${val}" "${line_num}"
                 ;;
             NO_LOG)
-                if parsed=$(parse_bool "${val}"); then
-                    NO_LOG="${parsed}"
-                else
-                    log_warn "Invalid boolean for ${key} in ${CONFIG_FILE}:${line_num} ('${val}')."
-                fi
+                set_config_bool NO_LOG "${key}" "${val}" "${line_num}"
                 ;;
             NOTIFY|KIUF_NOTIFY)
                 if [[ -z "${KIUF_NOTIFY+x}" ]]; then
-                    if parsed=$(parse_bool "${val}"); then
-                        NOTIFY="${parsed}"
-                    else
-                        log_warn "Invalid boolean for ${key} in ${CONFIG_FILE}:${line_num} ('${val}')."
-                    fi
+                    set_config_bool NOTIFY "${key}" "${val}" "${line_num}"
                 fi
                 ;;
             REBOOT|PROMPT_REBOOT)
-                if parsed=$(parse_bool "${val}"); then
-                    PROMPT_REBOOT="${parsed}"
-                else
-                    log_warn "Invalid boolean for ${key} in ${CONFIG_FILE}:${line_num} ('${val}')."
-                fi
+                set_config_bool PROMPT_REBOOT "${key}" "${val}" "${line_num}"
                 ;;
             FORCE)
-                if parsed=$(parse_bool "${val}"); then
-                    FORCE="${parsed}"
-                else
-                    log_warn "Invalid boolean for ${key} in ${CONFIG_FILE}:${line_num} ('${val}')."
-                fi
+                set_config_bool FORCE "${key}" "${val}" "${line_num}"
                 ;;
             SKIP|DEFAULT_SKIP)
                 [[ -n "${val}" ]] && add_skip_managers "${val}"
@@ -551,7 +503,8 @@ load_config() {
 }
 
 notify_enabled() {
-    [[ "${NOTIFY}" == "true" || "${NOTIFY}" == "1" ]]
+    local parsed
+    parsed=$(parse_bool "${NOTIFY}") && [[ "${parsed}" == "true" ]]
 }
 
 send_notification() {
@@ -724,6 +677,22 @@ check_battery() {
     return 0
 }
 
+net_probe_url() {
+    local url="$1"
+    local rc=0
+    curl -fsS --head --connect-timeout 3 --max-time 5 "${url}" >/dev/null 2>&1
+    rc=$?
+    if ((rc == 0)); then
+        return 0
+    fi
+    # Some servers/proxies reject HEAD (e.g., 403/405); retry with a tiny GET request
+    if ((rc == 22)); then
+        curl -fsS -o /dev/null --range 0-0 --connect-timeout 3 --max-time 5 "${url}" >/dev/null 2>&1
+        return $?
+    fi
+    return "${rc}"
+}
+
 check_internet() {
     log_info "Checking internet connectivity and stability..."
 
@@ -731,7 +700,7 @@ check_internet() {
         local ok_count=0
         local attempt
         for attempt in 1 2; do
-            if curl -fsS --head --connect-timeout 3 --max-time 5 "${NET_URL}" >/dev/null 2>&1; then
+            if net_probe_url "${NET_URL}"; then
                 ok_count=$((ok_count + 1))
             fi
             if ((attempt == 1)); then
@@ -818,7 +787,10 @@ snap_has_packages() {
 }
 
 snap_service_active() {
-    command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet snapd 2>/dev/null
+    command -v systemctl >/dev/null 2>&1 && {
+        systemctl is-active --quiet snapd.service 2>/dev/null ||
+        systemctl is-active --quiet snapd.socket 2>/dev/null
+    }
 }
 
 # --- Logging & Rotation ---
@@ -892,12 +864,14 @@ run_logged_cmd() {
     local mgr="$1"
     shift
 
+    # Use POSIX message locale so CHANGE_COUNT and reboot-detection patterns work
+    # consistently even when the user's system language is not English.
     if [[ -n "${TMP_LOG_DIR}" && -d "${TMP_LOG_DIR}" ]]; then
         local mgr_tmp="${TMP_LOG_DIR}/${mgr}.raw"
-        "$@" 2>&1 | tee -a "${mgr_tmp}"
+        env -u LC_ALL LC_MESSAGES=C LANGUAGE=C "$@" 2>&1 | tee -a "${mgr_tmp}"
         return "${PIPESTATUS[0]}"
     else
-        "$@"
+        env -u LC_ALL LC_MESSAGES=C LANGUAGE=C "$@"
         return $?
     fi
 }
@@ -1171,7 +1145,11 @@ pre_parse_config_args() {
                 shift
                 ;;
             --skip|--with|--only)
-                shift 2 2>/dev/null || shift
+                if (($# >= 2)) && [[ -n "$2" && "$2" != -* ]]; then
+                    shift 2
+                else
+                    shift
+                fi
                 ;;
             *)
                 shift
@@ -1322,11 +1300,23 @@ check_sudo() {
 
     local needs_root=false
 
-    if is_active_manager "dnf" && ! is_skipped "dnf" && command -v dnf >/dev/null 2>&1; then
+    if array_contains "dnf" "${ACTIVE_MANAGERS[@]}" && ! is_skipped "dnf" && command -v dnf >/dev/null 2>&1; then
         needs_root=true
     fi
 
-    if is_active_manager "snap" && ! is_skipped "snap" && command -v snap >/dev/null 2>&1 && snap_service_active && snap_has_packages; then
+    if array_contains "snap" "${ACTIVE_MANAGERS[@]}" && ! is_skipped "snap" && command -v snap >/dev/null 2>&1 && snap_service_active && snap_has_packages; then
+        needs_root=true
+    fi
+
+    if array_contains "toolbox" "${ACTIVE_MANAGERS[@]}" && ! is_skipped "toolbox" && command -v toolbox >/dev/null 2>&1; then
+        local tb_list
+        tb_list=$(list_toolbox_containers)
+        if [[ -n "${tb_list}" ]]; then
+            needs_root=true
+        fi
+    fi
+
+    if [[ "${PROMPT_REBOOT}" == true ]]; then
         needs_root=true
     fi
 
@@ -1350,12 +1340,17 @@ check_sudo() {
         SUDO_READY=true
         # Keep the sudo timestamp alive while this script is running
         (
+            sleep_pid=""
+            trap '[[ -n "${sleep_pid}" ]] && kill "${sleep_pid}" 2>/dev/null || true; exit 0' TERM INT
             while true; do
-                sleep 50
+                sleep 50 &
+                sleep_pid=$!
+                wait "${sleep_pid}" 2>/dev/null || true
+                sleep_pid=""
                 sudo -n true 2>/dev/null || exit 0
                 kill -0 "$$" 2>/dev/null || exit 0
             done
-        ) &
+        ) >/dev/null 2>&1 9>&- &
         SUDO_KEEPALIVE_PID=$!
         return 0
     else
@@ -1387,16 +1382,12 @@ update_dnf() {
     print_section "DNF (System Packages)"
 
     if is_skipped "dnf"; then
-        STATUS[dnf]="SKIPPED"
-        DETAIL[dnf]="skipped via --skip"
-        log_warn "DNF skipped by user."
+        skip_manager "dnf" "skipped via --skip" "DNF skipped by user."
         return 0
     fi
 
     if ! command -v dnf >/dev/null 2>&1; then
-        STATUS[dnf]="SKIPPED"
-        DETAIL[dnf]="not installed"
-        log_warn "DNF is not installed on this system."
+        skip_manager "dnf" "not installed" "DNF is not installed on this system."
         return 0
     fi
 
@@ -1503,34 +1494,26 @@ update_flatpak() {
     print_section "Flatpak (Applications)"
 
     if is_skipped "flatpak"; then
-        STATUS[flatpak]="SKIPPED"
-        DETAIL[flatpak]="skipped via --skip"
-        log_warn "Flatpak skipped by user."
+        skip_manager "flatpak" "skipped via --skip" "Flatpak skipped by user."
         return 0
     fi
 
     if ! command -v flatpak >/dev/null 2>&1; then
-        STATUS[flatpak]="SKIPPED"
-        DETAIL[flatpak]="not installed"
-        log_warn "Flatpak is not installed on this system."
+        skip_manager "flatpak" "not installed" "Flatpak is not installed on this system."
         return 0
     fi
 
     local remotes
     remotes=$(flatpak remotes 2>/dev/null || true)
     if [[ -z "${remotes}" ]]; then
-        STATUS[flatpak]="SKIPPED"
-        DETAIL[flatpak]="no remotes configured"
-        log_warn "Flatpak has no configured remotes."
+        skip_manager "flatpak" "no remotes configured" "Flatpak has no configured remotes."
         return 0
     fi
 
     local installed
     installed=$(flatpak list 2>/dev/null || true)
     if [[ -z "${installed}" ]]; then
-        STATUS[flatpak]="SKIPPED"
-        DETAIL[flatpak]="no applications installed"
-        log_warn "No Flatpak applications installed."
+        skip_manager "flatpak" "no applications installed" "No Flatpak applications installed."
         return 0
     fi
 
@@ -1602,30 +1585,22 @@ update_snap() {
     print_section "Snap (Snap Packages)"
 
     if is_skipped "snap"; then
-        STATUS[snap]="SKIPPED"
-        DETAIL[snap]="skipped via --skip"
-        log_warn "Snap skipped by user."
+        skip_manager "snap" "skipped via --skip" "Snap skipped by user."
         return 0
     fi
 
     if ! command -v snap >/dev/null 2>&1; then
-        STATUS[snap]="SKIPPED"
-        DETAIL[snap]="not installed"
-        log_warn "Snap is not installed on this system."
+        skip_manager "snap" "not installed" "Snap is not installed on this system."
         return 0
     fi
 
     if ! snap_service_active; then
-        STATUS[snap]="SKIPPED"
-        DETAIL[snap]="snapd service inactive"
-        log_warn "The snapd service is not active."
+        skip_manager "snap" "snapd service inactive" "The snapd service is not active."
         return 0
     fi
 
     if ! snap_has_packages; then
-        STATUS[snap]="SKIPPED"
-        DETAIL[snap]="no packages installed"
-        log_warn "No Snap packages installed."
+        skip_manager "snap" "no packages installed" "No Snap packages installed."
         return 0
     fi
 
@@ -1634,7 +1609,7 @@ update_snap() {
     if [[ "${CHECK_ONLY}" == true ]]; then
         log_info "Checking for pending Snap updates..."
         local pending
-        pending=$(snap refresh --list 2>&1)
+        pending=$(env -u LC_ALL LC_MESSAGES=C LANGUAGE=C snap refresh --list 2>&1)
         rc=$?
         if [[ "${rc}" -ne 0 ]]; then
             printf '%s\n' "${pending}" >&2
@@ -1693,16 +1668,12 @@ update_fwupdmgr() {
     print_section "Firmware (fwupdmgr)"
 
     if is_skipped "fwupdmgr"; then
-        STATUS[fwupdmgr]="SKIPPED"
-        DETAIL[fwupdmgr]="skipped via --skip"
-        log_warn "fwupdmgr skipped by user."
+        skip_manager "fwupdmgr" "skipped via --skip" "fwupdmgr skipped by user."
         return 0
     fi
 
     if ! command -v fwupdmgr >/dev/null 2>&1; then
-        STATUS[fwupdmgr]="SKIPPED"
-        DETAIL[fwupdmgr]="not installed"
-        log_warn "fwupdmgr is not installed on this system."
+        skip_manager "fwupdmgr" "not installed" "fwupdmgr is not installed on this system."
         return 0
     fi
 
@@ -1770,7 +1741,8 @@ update_fwupdmgr() {
     fi
 
     if [[ -n "${TMP_LOG_DIR}" && -f "${TMP_LOG_DIR}/fwupdmgr.raw" ]] && \
-       grep -qiE 'reboot|restart' "${TMP_LOG_DIR}/fwupdmgr.raw"; then
+       grep -viE 'does not require a? ?reboot|no reboot required|not require restart' "${TMP_LOG_DIR}/fwupdmgr.raw" | \
+       grep -qiE 'requires? a? ?reboot|reboot to complete|must reboot|restart your device|needs to be restarted|reboot required'; then
         REBOOT_REQUIRED=true
         STATUS[fwupdmgr]="OK"
         DETAIL[fwupdmgr]="updated (reboot required)"
@@ -1794,30 +1766,22 @@ update_distrobox() {
     print_section "Distrobox (Containers)"
 
     if is_skipped "distrobox"; then
-        STATUS[distrobox]="SKIPPED"
-        DETAIL[distrobox]="skipped via --skip"
-        log_warn "distrobox skipped by user."
+        skip_manager "distrobox" "skipped via --skip" "distrobox skipped by user."
         return 0
     fi
 
     if ! command -v distrobox >/dev/null 2>&1; then
-        STATUS[distrobox]="SKIPPED"
-        DETAIL[distrobox]="not installed"
-        log_warn "distrobox is not installed on this system."
+        skip_manager "distrobox" "not installed" "distrobox is not installed on this system."
         return 0
     fi
 
     if ! distrobox_has_containers; then
-        STATUS[distrobox]="SKIPPED"
-        DETAIL[distrobox]="no containers found"
-        log_warn "No Distrobox containers found."
+        skip_manager "distrobox" "no containers found" "No Distrobox containers found."
         return 0
     fi
 
     if [[ "${CHECK_ONLY}" == true ]]; then
-        STATUS[distrobox]="SKIPPED"
-        DETAIL[distrobox]="check not supported"
-        log_warn "distrobox does not provide a universal read-only check command."
+        skip_manager "distrobox" "check not supported" "distrobox does not provide a universal read-only check command."
         return 0
     fi
 
@@ -1848,16 +1812,12 @@ update_toolbox() {
     print_section "Toolbox (Containers)"
 
     if is_skipped "toolbox"; then
-        STATUS[toolbox]="SKIPPED"
-        DETAIL[toolbox]="skipped via --skip"
-        log_warn "toolbox skipped by user."
+        skip_manager "toolbox" "skipped via --skip" "toolbox skipped by user."
         return 0
     fi
 
     if ! command -v toolbox >/dev/null 2>&1; then
-        STATUS[toolbox]="SKIPPED"
-        DETAIL[toolbox]="not installed"
-        log_warn "toolbox is not installed on this system."
+        skip_manager "toolbox" "not installed" "toolbox is not installed on this system."
         return 0
     fi
 
@@ -1938,23 +1898,17 @@ update_pipx() {
     print_section "pipx (Python CLI Apps)"
 
     if is_skipped "pipx"; then
-        STATUS[pipx]="SKIPPED"
-        DETAIL[pipx]="skipped via --skip"
-        log_warn "pipx skipped by user."
+        skip_manager "pipx" "skipped via --skip" "pipx skipped by user."
         return 0
     fi
 
     if ! command -v pipx >/dev/null 2>&1; then
-        STATUS[pipx]="SKIPPED"
-        DETAIL[pipx]="not installed"
-        log_warn "pipx is not installed on this system."
+        skip_manager "pipx" "not installed" "pipx is not installed on this system."
         return 0
     fi
 
     if [[ "${CHECK_ONLY}" == true ]]; then
-        STATUS[pipx]="SKIPPED"
-        DETAIL[pipx]="check not supported"
-        log_warn "pipx does not provide a reliable read-only check command."
+        skip_manager "pipx" "check not supported" "pipx does not provide a reliable read-only check command."
         return 0
     fi
 
@@ -1980,23 +1934,17 @@ update_cargo() {
     print_section "Cargo (Rust Binaries)"
 
     if is_skipped "cargo"; then
-        STATUS[cargo]="SKIPPED"
-        DETAIL[cargo]="skipped via --skip"
-        log_warn "cargo skipped by user."
+        skip_manager "cargo" "skipped via --skip" "cargo skipped by user."
         return 0
     fi
 
     if ! command -v cargo >/dev/null 2>&1; then
-        STATUS[cargo]="SKIPPED"
-        DETAIL[cargo]="not installed"
-        log_warn "cargo is not installed on this system."
+        skip_manager "cargo" "not installed" "cargo is not installed on this system."
         return 0
     fi
 
     if ! cargo install-update --version >/dev/null 2>&1; then
-        STATUS[cargo]="SKIPPED"
-        DETAIL[cargo]="cargo-update not installed"
-        log_warn "cargo-update (cargo install-update) is not installed."
+        skip_manager "cargo" "cargo-update not installed" "cargo-update (cargo install-update) is not installed."
         return 0
     fi
 
@@ -2038,16 +1986,12 @@ update_npm() {
     print_section "npm (Global Node Packages)"
 
     if is_skipped "npm"; then
-        STATUS[npm]="SKIPPED"
-        DETAIL[npm]="skipped via --skip"
-        log_warn "npm skipped by user."
+        skip_manager "npm" "skipped via --skip" "npm skipped by user."
         return 0
     fi
 
     if ! command -v npm >/dev/null 2>&1; then
-        STATUS[npm]="SKIPPED"
-        DETAIL[npm]="not installed"
-        log_warn "npm is not installed on this system."
+        skip_manager "npm" "not installed" "npm is not installed on this system."
         return 0
     fi
 
@@ -2095,16 +2039,12 @@ update_rustup() {
     print_section "rustup (Rust Toolchains)"
 
     if is_skipped "rustup"; then
-        STATUS[rustup]="SKIPPED"
-        DETAIL[rustup]="skipped via --skip"
-        log_warn "rustup skipped by user."
+        skip_manager "rustup" "skipped via --skip" "rustup skipped by user."
         return 0
     fi
 
     if ! command -v rustup >/dev/null 2>&1; then
-        STATUS[rustup]="SKIPPED"
-        DETAIL[rustup]="not installed"
-        log_warn "rustup is not installed on this system."
+        skip_manager "rustup" "not installed" "rustup is not installed on this system."
         return 0
     fi
 
@@ -2150,16 +2090,12 @@ update_brew() {
     print_section "Homebrew (User Packages)"
 
     if is_skipped "brew"; then
-        STATUS[brew]="SKIPPED"
-        DETAIL[brew]="skipped via --skip"
-        log_warn "brew skipped by user."
+        skip_manager "brew" "skipped via --skip" "brew skipped by user."
         return 0
     fi
 
     if ! command -v brew >/dev/null 2>&1; then
-        STATUS[brew]="SKIPPED"
-        DETAIL[brew]="not installed"
-        log_warn "Homebrew (brew) is not installed on this system."
+        skip_manager "brew" "not installed" "Homebrew (brew) is not installed on this system."
         return 0
     fi
 
