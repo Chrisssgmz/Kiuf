@@ -7,7 +7,7 @@ A safe, modular, fault-tolerant Bash CLI tool to update **Fedora Workstation**. 
 ## Features
 
 - **Smart Detection:**
-  - **DNF:** Runs `dnf upgrade --refresh`, requests `sudo -v` once at the start only when needed, and checks if a reboot is required (`dnf needs-restarting -r`, compatible with both DNF5 and DNF4).
+  - **DNF:** Runs `dnf upgrade --refresh`, verifies `sudo` once at the start only when needed (checking passwordless/cached `sudo -n true` first for Distrobox/Podman/Toolbox and `NOPASSWD` setups before falling back to `sudo -v`), and checks if a reboot is required (`dnf needs-restarting -r`, compatible with both DNF5 and DNF4).
   - **Flatpak:** Verifies configured remotes and installed apps (`flatpak remotes` / `flatpak list`) and runs without `sudo` to respect both `--user` and `--system` installations.
   - **Snap:** Verifies `snap` is installed, `snapd` is active (`systemctl is-active`), and snap packages exist before running `sudo snap refresh`.
   - **Optional Managers (disabled by default):**

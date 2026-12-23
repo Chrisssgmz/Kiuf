@@ -4,7 +4,7 @@
 
 set -uo pipefail
 
-readonly VERSION="1.2.5"
+readonly VERSION="1.2.6"
 readonly SCRIPT_NAME="kiuf"
 readonly DEFAULT_MAX_LOGS=15
 readonly DEFAULT_MIN_DISK_MB=2048
@@ -1292,6 +1292,27 @@ parse_args() {
 }
 
 # --- Sudo Verification ---
+is_in_container() {
+    [[ -n "${CONTAINER_ID:-}" || -f /run/.containerenv || -f /.dockerenv || -f /run/.toolboxenv ]]
+}
+
+start_sudo_keepalive() {
+    # Keep the sudo timestamp alive while this script is running
+    (
+        sleep_pid=""
+        trap '[[ -n "${sleep_pid}" ]] && kill "${sleep_pid}" 2>/dev/null || true; exit 0' TERM INT
+        while true; do
+            sleep 50 &
+            sleep_pid=$!
+            wait "${sleep_pid}" 2>/dev/null || true
+            sleep_pid=""
+            sudo -n true 2>/dev/null || exit 0
+            kill -0 "$$" 2>/dev/null || exit 0
+        done
+    ) >/dev/null 2>&1 9>&- &
+    SUDO_KEEPALIVE_PID=$!
+}
+
 check_sudo() {
     # Read-only mode (--check) does not require root privileges
     if [[ "${CHECK_ONLY}" == true ]]; then
@@ -1335,26 +1356,25 @@ check_sudo() {
         return 1
     fi
 
+    # Verify non-interactive sudo first (handles NOPASSWD rules in Distrobox/Podman/Toolbox
+    # and cached credentials without hitting sudo -v's verifypw=all password prompt).
+    if sudo -n true >/dev/null 2>&1; then
+        SUDO_READY=true
+        log_info "Administrator privileges verified (no password required)."
+        start_sudo_keepalive
+        return 0
+    fi
+
     log_info "Administrator privileges are required to update system packages."
     if sudo -v; then
         SUDO_READY=true
-        # Keep the sudo timestamp alive while this script is running
-        (
-            sleep_pid=""
-            trap '[[ -n "${sleep_pid}" ]] && kill "${sleep_pid}" 2>/dev/null || true; exit 0' TERM INT
-            while true; do
-                sleep 50 &
-                sleep_pid=$!
-                wait "${sleep_pid}" 2>/dev/null || true
-                sleep_pid=""
-                sudo -n true 2>/dev/null || exit 0
-                kill -0 "$$" 2>/dev/null || exit 0
-            done
-        ) >/dev/null 2>&1 9>&- &
-        SUDO_KEEPALIVE_PID=$!
+        start_sudo_keepalive
         return 0
     else
         log_err "Failed to obtain sudo privileges. Managers requiring root will fail."
+        if is_in_container; then
+            log_warn "Container environment detected: if your user has no password, configure NOPASSWD in sudoers, set a password with 'passwd', or run ${SCRIPT_NAME} as root."
+        fi
         SUDO_READY=false
         return 1
     fi
