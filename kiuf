@@ -4,7 +4,7 @@
 
 set -uo pipefail
 
-readonly VERSION="1.2.6"
+readonly VERSION="1.2.7"
 readonly SCRIPT_NAME="kiuf"
 readonly DEFAULT_MAX_LOGS=15
 readonly DEFAULT_MIN_DISK_MB=2048
@@ -1775,11 +1775,20 @@ update_fwupdmgr() {
 }
 
 # --- Optional Manager: Distrobox ---
-distrobox_has_containers() {
-    local output lines
-    output=$(distrobox list --no-color 2>/dev/null) || return 1
-    lines=$(printf '%s\n' "${output}" | awk 'NF {count++} END {print count+0}')
-    ((lines > 1))
+list_distrobox_containers() {
+    # Filter strictly by valid hex ID and OCI container name to avoid corrupted
+    # spillover rows emitted by distrobox-list when an image has multiline OCI labels.
+    distrobox list --no-color 2>/dev/null | awk -F'|' '
+        NR > 1 && NF >= 4 {
+            id = $1
+            name = $2
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", id)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+            if (id ~ /^[0-9a-fA-F]+$/ && name ~ /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ && !seen[name]++) {
+                print name
+            }
+        }
+    '
 }
 
 update_distrobox() {
@@ -1795,7 +1804,13 @@ update_distrobox() {
         return 0
     fi
 
-    if ! distrobox_has_containers; then
+    local -a containers=()
+    local c
+    while IFS= read -r c; do
+        [[ -n "${c}" ]] && containers+=("${c}")
+    done < <(list_distrobox_containers)
+
+    if ((${#containers[@]} == 0)); then
         skip_manager "distrobox" "no containers found" "No Distrobox containers found."
         return 0
     fi
@@ -1805,20 +1820,26 @@ update_distrobox() {
         return 0
     fi
 
-    local rc=0
-    log_info "Running: distrobox upgrade --all"
-    run_logged_cmd "distrobox" distrobox upgrade --all
-    rc=$?
+    local rc=0 had_error=false failed_names=()
+    for c in "${containers[@]}"; do
+        log_info "Running: distrobox upgrade ${c}"
+        run_logged_cmd "distrobox" distrobox upgrade "${c}"
+        rc=$?
+        if [[ "${rc}" -ne 0 ]]; then
+            had_error=true
+            failed_names+=("${c}")
+            log_err "Distrobox container '${c}' exited with error (exit code ${rc})."
+        fi
+    done
 
-    if [[ "${rc}" -ne 0 ]]; then
+    if [[ "${had_error}" == true ]]; then
         STATUS[distrobox]="ERROR"
-        DETAIL[distrobox]="exit code ${rc}"
-        log_err "distrobox exited with error (exit code ${rc})."
+        DETAIL[distrobox]="failed: ${failed_names[*]}"
         return 0
     fi
 
     STATUS[distrobox]="OK"
-    DETAIL[distrobox]="updated"
+    DETAIL[distrobox]="updated (${#containers[@]} container(s))"
     log_ok "Distrobox containers updated successfully."
     return 0
 }

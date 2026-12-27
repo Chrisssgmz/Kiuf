@@ -12,7 +12,7 @@ A safe, modular, fault-tolerant Bash CLI tool to update **Fedora Workstation**. 
   - **Snap:** Verifies `snap` is installed, `snapd` is active (`systemctl is-active`), and snap packages exist before running `sudo snap refresh`.
   - **Optional Managers (disabled by default):**
     - **Firmware (`fwupdmgr`, alias `firmware`):** Refreshes LVFS metadata and updates device firmware (`fwupdmgr update --no-reboot-check`), detecting when a reboot is needed.
-    - **Containers (`distrobox`, `toolbox`):** Updates all Distrobox containers (`distrobox upgrade --all`) or every Fedora Toolbox container (`toolbox run --container <name> sudo dnf upgrade --refresh`).
+    - **Containers (`distrobox`, `toolbox`):** Updates each valid Distrobox container individually (`distrobox upgrade <name>`, avoiding `distrobox upgrade --all` parsing issues on images with multiline OCI labels) and every Fedora Toolbox container (`toolbox run --container <name> sudo dnf upgrade --refresh`).
     - **User Managers (`pipx`, `cargo`, `npm`, `rustup`, `brew`):** Enabled individually with `--with <manager>` or all together via `--with all`.
 - **Configuration File:** Optional `~/.config/kiuf/config` (`$XDG_CONFIG_HOME/kiuf/config`) to store default options safely without repeating CLI flags (precedence: defaults < config file < environment variables < CLI flags).
 - **Preflight Safety Checks & Locking:**
